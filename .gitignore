@@ -1,0 +1,32 @@
+# ============ 运行时数据（含登录凭证与业务数据，绝不入库）============
+# data/ 下有：
+#   cookies.json        —— 1688 / 店小秘 真实登录 Cookie
+#   xiong.db            —— 采购订单、入库台账、发货记录
+#   browser-profile/    —— Playwright 持久化登录态（几十 MB）
+#   ali-cache.json      —— 1688 采集缓存（含买家与订单信息）
+#   logs/               —— 服务日志
+# 这些属于私有数据，克隆仓库后由程序自动重建。
+data/
+
+# ============ Python ============
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ============ 前端 ============
+node_modules/
+# 构建产物：由 start.command 或 pnpm build 自动生成
+frontend/dist/
+*.tsbuildinfo
+
+# ============ 系统与编辑器 ============
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# ============ 备份文件 ============
+*.bak
+*.bak-*
