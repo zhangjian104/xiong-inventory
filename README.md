@@ -316,3 +316,55 @@ export_profit_matched.py → 核算 Excel
 采购成本取该 SKU **最近一次** 1688 采购单价。若某 SKU 从未在 1688 下单过
 （映射表里也没有），成本会算作 0，导致利润虚高，脚本会把这些行单独列出提示。
 
+## 常见问题排查
+
+### 改了代码但界面没变化
+
+按这个顺序查，缺一步都会看不到效果：
+
+1. **服务是否重启**？Python 改动不重启不生效
+   ```bash
+   lsof -nP -iTCP:5566 -sTCP:LISTEN   # 看有没有进程
+   ```
+2. **前端是否重新构建**？Vite 产物文件名会变
+   ```bash
+   cd frontend && npm run build
+   ```
+3. **浏览器强刷** `⌘ + Shift + R`（普通刷新可能用缓存）
+
+### 「登录态正常但请求发不出去」
+
+如果是 1688 页面上的脚本（Tampermonkey）改店小秘 SKU 失败，
+且**服务端日志里连一条 POST 都看不到**，这是浏览器的网络权限限制，不是 CORS 配置问题。
+
+控制台会显示：
+
+```
+Access to fetch at 'http://127.0.0.1:5566/api/mapping' from origin
+'https://air.1688.com' has been blocked by CORS policy:
+Permission was denied for this request to access the `loopback` address space.
+```
+
+**这句话虽然写着 "CORS policy"，但加多少 CORS 响应头都没用** ——
+拦截点在 `Private Network Access`（公网页面访问私有网络）权限层，比 CORS 更靠前。
+
+判据：**服务端日志有没有收到请求**。收不到 = 浏览器层就掐断了。
+
+解决：脚本改用 `GM_xmlhttpRequest`（走扩展后台，不受页面网络策略约束），
+同时服务端补响应头：
+
+```python
+# backend/api.py: _add_cors_for_script
+if request.headers.get("Access-Control-Request-Private-Network"):
+    resp.headers["Access-Control-Allow-Private-Network"] = "true"
+```
+
+该头仅返回给已通过 origin 校验的 1688 域，不会无条件吐给任何来源。
+
+### 库存数字看着不对
+
+1. 点「拉取最新」重新采集
+2. 检查是否有手工调整残留：`SELECT * FROM stock_adjust;`
+3. 看有没有 SKU 同时被多行统计（映射表里同一 1688 SKU 指向不同店小秘 SKU）
+
+
