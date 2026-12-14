@@ -77,6 +77,31 @@ python3 run.py
 **为什么会缺 1688 SKU**：这些行是店小秘有订单（占用库存）但 1688 侧没采购记录/映射，
 系统会先用映射表反查补全，仍查不到的才显示「缺 1688 SKU」让你手工补。
 
+### 改一个 SKU 不会连带其他（重要）
+
+一个店小秘 SKU 常对应多个 1688 SKU（同款多渠道采购）。
+改其中一个的映射时，**只有这一个跟着变，同组其他不受影响**。
+
+**曾经踩过的坑**：缓存行里 `[SKU1, SKU2]` 原本同属店小秘 A。
+用户把 SKU1 改到 B 后，旧逻辑取「第一个查到映射的 SKU」当整行归属，
+结果 `dxm` 变成 B，但 `aliSkus` 仍含 SKU2 —— **SKU2 被一起拖进 B**。
+
+修复方式：按每个 SKU 自己的映射分组，属于谁就归谁。
+
+```python
+# backend/api.py: _resync_rows
+groups: dict[str, list[str]] = {}
+for a in cand:
+    d = mapping.lookup_dxm(a) or ""
+    groups.setdefault(d, []).append(a)
+```
+
+**另有一个接口未接入前端**：`POST /api/mapping/move-group` 支持「整组迁移」
+（以服务端映射表为准，不信任前端传来的 aliSkus 列表）。
+前端 `StockPage` 目前仍调 `/api/mapping/batch` 并提交整行列表，
+若看板缓存过期可能漏改个别 SKU。接口已就绪，接线后即可彻底避免。
+
+
 ### 看板显示范围
 
 「在架库存」列表显示**所有采购过的商品**，不只是还在途的：
