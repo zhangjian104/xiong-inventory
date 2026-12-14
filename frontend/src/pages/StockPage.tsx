@@ -61,6 +61,10 @@ export interface StockRow {
   shippedTotal: number;
   /** 入库缺口：发货成功件数 > 入库件数 的超出量（说明入库记录没录全） */
   overflowQty?: number;
+  /** 人工调整量：在架被手工改过多少（0 表示没手工改过） */
+  adjustQty?: number;
+  /** 纯系统计算值（入库累计 − 发货累计），不含人工调整 */
+  calcInStock?: number;
   occupiedByState: Record<string, number>;
   occupiedOrders: string[];
   transitItems: TransitItem[];
@@ -68,6 +72,25 @@ export interface StockRow {
   signedQty: number;
   /** 已下架（Temu 后台删除）：仅在「显示已下架」时出现在看板 */
   delisted?: boolean;
+}
+
+/** /api/stock/lookup 的返回：编辑映射时用来确认这个 SKU 有多少在架 */
+interface StockLookup {
+  ok: boolean;
+  found: boolean;
+  dxmSku: string;
+  inStock: number;
+  receivedTotal: number;
+  shippedTotal: number;
+  occupied: number;
+  available: number;
+  inTransit: number;
+  signed: number;
+  productName: string;
+  specText: string;
+  imageUrl: string;
+  receiptCount: number;
+  lastReceiptAt: string;
 }
 
 interface StockSummary {
@@ -728,10 +751,46 @@ function SkuCell({ row, onSaved }: { row: StockRow; onSaved: () => void }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
+  // 编辑态实时查询：输入的这个店小秘 SKU 目前有多少在架库存
+  // 【为什么需要】改映射时最怕改错 SKU，看不到对应库存就只能凭记忆。
+  // 旁边直接显示在架/占用/可用，一眼就能判断是不是想找的那个商品。
+  const [lookup, setLookup] = useState<StockLookup | null>(null);
+  const [lookupBusy, setLookupBusy] = useState(false);
+
+  useEffect(() => {
+    if (!editing) return;
+    const sku = dxmVal.trim();
+    // 太短的不查（避免每敲一个字都打接口）
+    if (!sku || sku.length < 5) {
+      setLookup(null);
+      return;
+    }
+    let cancelled = false;
+    setLookupBusy(true);
+    const timer = setTimeout(() => {
+      fetch(`/api/stock/lookup?sku=${encodeURIComponent(sku)}`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (!cancelled) setLookup(d?.ok ? d : null);
+        })
+        .catch(() => {
+          if (!cancelled) setLookup(null);
+        })
+        .finally(() => {
+          if (!cancelled) setLookupBusy(false);
+        });
+    }, 350); // 防抖：停止输入 350ms 后才查
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [editing, dxmVal]);
+
   const startEdit = () => {
     setDxmVal(row.dxmSku || '');
     setAliVal(row.aliSkus.join(', '));
     setErr('');
+    setLookup(null);
     setEditing(true);
   };
 
@@ -817,6 +876,64 @@ function SkuCell({ row, onSaved }: { row: StockRow; onSaved: () => void }) {
             className="w-28 rounded border px-1 py-0.5 font-mono text-[11px] outline-none focus:border-blue-500"
           />
         </div>
+
+        {/* 该 SKU 当前的库存快照 —— 确认改对了没有
+            改映射最怕改错，旁边直接给出在架/可用件数就能一眼核对 */}
+        {lookupBusy && (
+          <div className="pl-[60px] text-[10px] text-muted-foreground">查询库存…</div>
+        )}
+        {!lookupBusy && lookup && lookup.inStock > 0 && (
+          <div className="rounded border border-emerald-200 bg-emerald-50/60 px-1.5 py-1 text-[10px] leading-tight">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="text-muted-foreground">在架</span>
+              <span className="font-bold tabular-nums text-emerald-700">{lookup.inStock}</span>
+              {lookup.occupied > 0 && (
+                <>
+                  <span className="text-muted-foreground">占用</span>
+                  <span className="font-semibold tabular-nums text-amber-700">
+                    {lookup.occupied}
+                  </span>
+                </>
+              )}
+              <span className="text-muted-foreground">可用</span>
+              <span
+                className={cn(
+                  'font-bold tabular-nums',
+                  lookup.available < 0 ? 'text-rose-600' : 'text-emerald-700',
+                )}
+              >
+                {lookup.available}
+              </span>
+              {lookup.inTransit > 0 && (
+                <>
+                  <span className="text-muted-foreground">在途</span>
+                  <span className="font-semibold tabular-nums text-blue-600">
+                    {lookup.inTransit}
+                  </span>
+                </>
+              )}
+            </div>
+            {(lookup.productName || lookup.receiptCount > 0) && (
+              <div className="mt-0.5 truncate text-muted-foreground">
+                {lookup.productName && (
+                  <span title={lookup.productName}>{lookup.productName.slice(0, 18)}</span>
+                )}
+                {lookup.receiptCount > 0 && (
+                  <span className="ml-1">
+                    · 入库 {lookup.receiptCount} 批（累计 {lookup.receivedTotal}
+                    {lookup.shippedTotal > 0 && `，已发 ${lookup.shippedTotal}`}）
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {!lookupBusy && lookup && !lookup.found && (
+          <div className="pl-[60px] text-[10px] text-amber-600">无在架库存</div>
+        )}
+        {!lookupBusy && lookup && lookup.found && lookup.inStock <= 0 && (
+          <div className="pl-[60px] text-[10px] text-amber-600">无在架库存</div>
+        )}
         <div className="flex items-center gap-1">
           <span className="w-14 shrink-0 text-[10px] text-muted-foreground">1688</span>
           <input
@@ -1052,6 +1169,192 @@ function DelistedBadge({ row }: { row: StockRow }) {
   );
 }
 
+/**
+ * 在架单元格：展示 + 点击编辑
+ *
+ * 【为什么允许直接改】
+ *   在架 = 入库累计 − 发货累计。只要入库记录有缺失（系统 12-08 才开始录，
+ *   更早的货没录进来），算出来的数就会偏小。用户实际点过货、知道真实数量，
+ *   就应该能直接改。
+ *
+ * 【为什么改的是「调整量」不是原始台账】
+ *   直接插入一条入库单会污染入库台账（入库件数、批次、渠道统计全被带偏），
+ *   事后也分不清哪条是真入库。所以这里提交的是「我想让它显示成 N」，
+ *   后端换算成差值存到 stock_adjust，原始台账永远真实、调整可撤销。
+ *
+ * 【改过之后怎么看出来】
+ *   数字旁边标「手工」，鼠标悬停能看到「系统算出 X，你改成了 Y」，
+ *   并提供一键撤销，回到系统值。
+ */
+function InStockCell({ row, onSaved }: { row: StockRow; onSaved: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [val, setVal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const adjusted = (row.adjustQty ?? 0) !== 0;
+
+  // 【记账主体：优先店小秘 SKU，没有就用 1688 SKU】
+  //   调整量必须挂在某个标识上。正常情况下挂店小秘 SKU（库存就按它记账）。
+  //   但「未映射」的行也有在架库存要修正（比如新采购还没配映射），
+  //   不能因为缺映射就不让改 —— 那反而把这些货彻底锁死了。
+  //   所以没有店小秘 SKU 时，退化成用第一个 1688 SKU 当 key。
+  const adjustKey = row.dxmSku || (row.aliSkus && row.aliSkus[0]) || '';
+  const canEdit = !!adjustKey;
+
+  const startEdit = () => {
+    if (!canEdit) return;
+    setVal(String(row.inStockQty ?? 0));
+    setErr('');
+    setEditing(true);
+  };
+
+  const submit = async () => {
+    const raw = val.trim();
+    if (!/^\d+$/.test(raw)) {
+      setErr('请填 0 或正整数');
+      return;
+    }
+    const qty = Number(raw);
+    if (qty === row.inStockQty) {
+      setEditing(false);
+      return;
+    }
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await fetch('/api/stock/adjust', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dxmSku: adjustKey, qty }),
+      }).then((x) => x.json());
+      if (r.ok) {
+        setEditing(false);
+        onSaved();
+      } else {
+        setErr(r.error ?? '保存失败');
+      }
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearAdjust = async () => {
+    setBusy(true);
+    try {
+      await fetch('/api/stock/adjust/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dxmSku: adjustKey }),
+      });
+      onSaved();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ===== 编辑态 =====
+  if (editing) {
+    return (
+      <div className="flex flex-col items-end gap-1 rounded bg-emerald-50/70 p-1 ring-1 ring-emerald-300">
+        <div className="flex items-center gap-1">
+          <input
+            autoFocus
+            value={val}
+            onChange={(e) => setVal(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') void submit();
+              if (e.key === 'Escape') setEditing(false);
+            }}
+            inputMode="numeric"
+            className="w-20 rounded border-2 border-emerald-500 bg-white px-1.5 py-0.5 text-right text-sm font-bold tabular-nums text-emerald-800 outline-none focus:border-emerald-600"
+          />
+          <button
+            onClick={() => void submit()}
+            disabled={busy}
+            title="保存（回车）"
+            className="rounded bg-emerald-600 p-1 text-white hover:bg-emerald-700 disabled:opacity-50"
+          >
+            <Check className="size-3.5" />
+          </button>
+          <button
+            onClick={() => setEditing(false)}
+            title="取消（Esc）"
+            className="rounded border border-slate-300 bg-white p-1 text-slate-500 hover:bg-slate-100"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+        {err && <span className="text-[10px] text-rose-600">{err}</span>}
+        {!err && (row.calcInStock ?? 0) !== row.inStockQty && (
+          <span className="text-[10px] text-slate-500">
+            系统算出 {row.calcInStock ?? 0}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  // ===== 展示态 =====
+  return (
+    <div className="group flex flex-col items-end">
+      <button
+        onClick={startEdit}
+        disabled={!canEdit}
+        title={
+          !canEdit
+            ? '这一行缺少可用的 SKU 标识，无法记录库存调整'
+            : adjusted
+              ? `已手工调整\n系统算出 ${row.calcInStock ?? 0}，你改成了 ${row.inStockQty}\n点击可再改`
+              : '点击可直接修改在架件数'
+        }
+        className={cn(
+          'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-bold tabular-nums transition',
+          canEdit && 'hover:bg-emerald-100 hover:ring-1 hover:ring-emerald-400',
+          !canEdit && 'cursor-not-allowed opacity-60',
+          adjusted ? 'text-amber-700' : 'text-emerald-700',
+        )}
+      >
+        {row.inStockQty}
+        {adjusted ? (
+          <span className="rounded bg-amber-100 px-1 text-[9px] font-normal text-amber-700">
+            手工
+          </span>
+        ) : (
+          canEdit && (
+            // 悬停才出现的铅笔，明确告诉用户「这里能点」
+            <Pencil className="size-2.5 opacity-0 transition group-hover:opacity-60" />
+          )
+        )}
+      </button>
+      {row.shippedTotal > 0 && (
+        <div className="text-[10px] text-muted-foreground">已扣 {row.shippedTotal}</div>
+      )}
+      {(row.overflowQty ?? 0) > 0 && (
+        <div
+          className="text-[10px] text-rose-500"
+          title={`发货成功 ${row.shippedTotal} 件，但入库只录了 ${row.receivedTotal} 件。差额 ${row.overflowQty} 件是更早的入库没录进系统，在架已按 0 计。`}
+        >
+          入库缺 {row.overflowQty}
+        </div>
+      )}
+      {adjusted && (
+        <button
+          onClick={() => void clearAdjust()}
+          disabled={busy}
+          title={`撤销手工调整，回到系统值 ${row.calcInStock ?? 0}`}
+          className="text-[10px] text-muted-foreground hover:text-rose-600 hover:underline"
+        >
+          撤销
+        </button>
+      )}
+    </div>
+  );
+}
+
 function StockRowView({
   row,
   onReceive,
@@ -1150,18 +1453,7 @@ function StockRowView({
       </td>
 
       <td className="px-3 py-2 text-right">
-        <div className="font-bold tabular-nums text-emerald-700">{row.inStockQty}</div>
-        {row.shippedTotal > 0 && (
-          <div className="text-[10px] text-muted-foreground">已扣 {row.shippedTotal}</div>
-        )}
-        {(row.overflowQty ?? 0) > 0 && (
-          <div
-            className="text-[10px] text-rose-500"
-            title={`发货成功 ${row.shippedTotal} 件，但入库只录了 ${row.receivedTotal} 件。差额 ${row.overflowQty} 件是更早的入库没录进系统，在架已按 0 计。`}
-          >
-            入库缺 {row.overflowQty}
-          </div>
-        )}
+        <InStockCell row={row} onSaved={onMapped} />
       </td>
 
       <td className="px-3 py-2">

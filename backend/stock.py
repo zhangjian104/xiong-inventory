@@ -38,7 +38,9 @@ CREATE TABLE IF NOT EXISTS receipts (
     expected_qty INTEGER,
     received_qty INTEGER NOT NULL,
     ali_order_ids TEXT,
-    remark      TEXT
+    remark      TEXT,
+    -- 采购渠道：1688 / pdd（拼多多）。默认 1688 兼容历史数据
+    channel     TEXT DEFAULT '1688'
 );
 
 -- 已交运扣减记录：保证同一店小秘订单的同一 SKU 只扣一次
@@ -54,6 +56,24 @@ CREATE TABLE IF NOT EXISTS shipped_deducted (
 
 CREATE INDEX IF NOT EXISTS idx_receipts_sku ON receipts(dxm_sku);
 CREATE INDEX IF NOT EXISTS idx_deducted_sku ON shipped_deducted(dxm_sku);
+
+-- 在架库存人工调整：用户在库存看板上直接改「在架」数字时记在这里
+--
+-- 【为什么单独建表，不直接改 receipts】
+--   在架是算出来的：入库累计 − 发货累计。直接插入一条负数入库单会污染
+--   入库台账（入库件数、批次、渠道统计全都被带偏），而且很难看出来是
+--   人工改的还是真入库。
+--   所以单独记「调整量」，最终在架 = 计算值 + 调整量。
+--   好处：原始台账永远可追溯，调整可以随时撤销，也不会破坏渠道汇总。
+CREATE TABLE IF NOT EXISTS stock_adjust (
+    dxm_sku    TEXT PRIMARY KEY,
+    -- 调整量（可正可负）：最终在架 = (入库累计 − 发货累计) + adjust_qty
+    adjust_qty INTEGER NOT NULL,
+    -- 改之前系统算出来的在架值，用于追溯「当时是什么情况」
+    base_qty   INTEGER,
+    remark     TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -71,19 +91,40 @@ def conn():
 def init() -> None:
     with conn() as c:
         c.executescript(SCHEMA)
+        _migrate(c)
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """轻量迁移：给已存在的表补新字段
+
+    【为什么需要】SCHEMA 用的是 CREATE TABLE IF NOT EXISTS，
+    表已经存在时不会执行建表语句，新加的字段永远不会生效。
+    所以要显式检查并 ALTER TABLE。
+    """
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(receipts)").fetchall()}
+    if "channel" not in cols:
+        # 历史入库单都是 1688 渠道，默认值直接填上
+        c.execute("ALTER TABLE receipts ADD COLUMN channel TEXT DEFAULT '1688'")
+        c.execute("UPDATE receipts SET channel='1688' WHERE channel IS NULL")
 
 
 # ============ 入库 ============
 
 def create_receipt(payload: dict[str, Any]) -> int:
-    """生成一条入库单（用户确认收货时调用）"""
+    """生成一条入库单（用户确认收货时调用）
+
+    channel: 采购渠道，1688 / pdd（拼多多）。默认 1688 兼容老调用方。
+    """
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    channel = str(payload.get("channel") or "1688").strip().lower()
+    if channel not in ("1688", "pdd"):
+        channel = "1688"
     with conn() as c:
         cur = c.execute(
             """INSERT INTO receipts
                (created_at, ali_skus, dxm_sku, product_name, spec_text, image_url,
-                expected_qty, received_qty, ali_order_ids, remark)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                expected_qty, received_qty, ali_order_ids, remark, channel)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 now,
                 ",".join(payload.get("aliSkus") or []),
@@ -95,6 +136,7 @@ def create_receipt(payload: dict[str, Any]) -> int:
                 int(payload["receivedQty"]),
                 ",".join(payload.get("aliOrderIds") or []),
                 payload.get("remark") or "",
+                channel,
             ),
         )
         return cur.lastrowid
@@ -272,17 +314,220 @@ def stock_by_sku() -> dict[str, dict]:
             )
             cur["shippedTotal"] = int(r["qty"] or 0)
 
-    for v in result.values():
-        # 在架 = 入库累计 − 发货成功累计
+    # 【人工调整】读出来叠加到最终在架值上
+    #   调整量单独存表，不改动 receipts / shipped_deducted 原始台账。
+    #   这样入库件数、批次、渠道统计仍然真实，调整也能随时撤销。
+    adjusts: dict[str, dict] = {}
+    with conn() as c:
+        try:
+            for r in c.execute(
+                "SELECT dxm_sku, adjust_qty, base_qty, remark, updated_at FROM stock_adjust"
+            ).fetchall():
+                adjusts[r["dxm_sku"]] = {
+                    "adjustQty": int(r["adjust_qty"] or 0),
+                    "baseQty": int(r["base_qty"] or 0),
+                    "remark": r["remark"] or "",
+                    "updatedAt": r["updated_at"] or "",
+                }
+        except sqlite3.OperationalError:
+            # 老库还没建表（init 未跑）时静默跳过，不影响主流程
+            pass
+
+    # 只有调整量、没有任何台账记录的 SKU 也要出现在结果里，
+    # 否则用户手工填的数量会凭空消失。
+    for sku, adj in adjusts.items():
+        if sku not in result:
+            result[sku] = {
+                "dxmSku": sku,
+                "receivedTotal": 0,
+                "shippedTotal": 0,
+                "inStock": 0,
+                "receiptCount": 0,
+                "productName": "",
+                "specText": "",
+                "imageUrl": "",
+                "lastReceiptAt": "",
+            }
+
+    for sku, v in result.items():
+        # 计算值 = 入库累计 − 发货成功累计
         raw = v["receivedTotal"] - v["shippedTotal"]
         # 【为什么不能直接显示负数】真实在架件数不可能小于 0。
         # 出现负数只说明「该 SKU 的入库记录不完整」——12-08 才开始录入入库，
         # 更早的入库（货早卖完了）没进系统。此时如实显示负数会让人误以为
         # 库存算错了，正确做法是夹到 0，并把超出量单独记为 overflowQty，
         # 供前端提示「发货量大于入库量，入库记录需补录」。
-        v["inStock"] = raw if raw > 0 else 0
+        clamped = raw if raw > 0 else 0
+
+        adj = adjusts.get(sku)
+        if adj:
+            # 最终在架 = 夹断后的计算值 + 人工调整
+            v["inStock"] = max(0, clamped + adj["adjustQty"])
+            v["adjustQty"] = adj["adjustQty"]
+            v["adjustBase"] = clamped
+            v["adjustRemark"] = adj["remark"]
+            v["adjustAt"] = adj["updatedAt"]
+        else:
+            v["inStock"] = clamped
+            v["adjustQty"] = 0
+
+        v["calcInStock"] = clamped
         v["overflowQty"] = -raw if raw < 0 else 0
     return result
+
+
+def set_adjust(dxm_sku: str, target_qty: int, remark: str = "") -> dict[str, Any]:
+    """把某个 SKU 的「在架」直接改成指定值。
+
+    【为什么存的是差值而不是目标值】
+      在架会随新入库/新发货变化。如果只存目标值，之后来一批新入库，
+      在架就被冻死不变了。
+      存差值（= 目标值 − 当时计算值）才符合直觉：调整是一次性的修正，
+      后续的入库/发货照常累加。
+
+    【target_qty 传负数或 0】
+      target_qty = 0 时把 adjust 设成「抵消掉当前计算值」，即在架归零。
+    """
+    base = 0
+    calc = stock_by_sku().get(dxm_sku, {})
+    if calc:
+        # 去掉既有调整后的纯计算值
+        base = int(calc.get("calcInStock") or 0)
+
+    adjust = int(target_qty) - base
+    now = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with conn() as c:
+        c.execute(
+            """INSERT INTO stock_adjust (dxm_sku, adjust_qty, base_qty, remark, updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(dxm_sku) DO UPDATE SET
+                 adjust_qty=excluded.adjust_qty,
+                 base_qty=excluded.base_qty,
+                 remark=excluded.remark,
+                 updated_at=excluded.updated_at""",
+            (str(dxm_sku).strip(), adjust, base, remark, now),
+        )
+
+    return {
+        "dxmSku": dxm_sku,
+        "targetQty": int(target_qty),
+        "calcInStock": base,
+        "adjustQty": adjust,
+    }
+
+
+def clear_adjust(dxm_sku: str) -> bool:
+    """撤销人工调整，回到系统算出来的在架值"""
+    with conn() as c:
+        cur = c.execute("DELETE FROM stock_adjust WHERE dxm_sku=?", (str(dxm_sku).strip(),))
+        return cur.rowcount > 0
+
+
+def list_adjust() -> dict[str, dict[str, Any]]:
+    """所有人工调整过的 SKU"""
+    out: dict[str, dict[str, Any]] = {}
+    with conn() as c:
+        try:
+            for r in c.execute(
+                "SELECT * FROM stock_adjust ORDER BY updated_at DESC"
+            ).fetchall():
+                out[r["dxm_sku"]] = {
+                    "dxmSku": r["dxm_sku"],
+                    "adjustQty": int(r["adjust_qty"] or 0),
+                    "baseQty": int(r["base_qty"] or 0),
+                    "remark": r["remark"] or "",
+                    "updatedAt": r["updated_at"] or "",
+                }
+        except sqlite3.OperationalError:
+            pass
+    return out
+
+
+def channel_summary() -> dict[str, Any]:
+    """按采购渠道汇总（1688 / 拼多多）
+
+    【为什么单独一个函数而不塞进 stock_by_sku】
+      stock_by_sku 是按 SKU 聚合的台账，一个 SKU 可能既有 1688 入库
+      又有拼多多入库（用户选的是「按入库批次标渠道」）。
+      渠道统计必须回到 receipts 逐条累加，不能从 SKU 汇总里反推。
+
+    返回：
+      {
+        channels: {
+          "1688": {orderCount, receiptCount, qty, amount, ...},
+          "pdd":  {...},
+        },
+        total: {...},
+        details: [逐条入库明细，带渠道，供表格展示]
+      }
+    """
+    import json as _json
+
+    channels: dict[str, dict] = {
+        "1688": _empty_channel("1688"),
+        "pdd": _empty_channel("pdd"),
+    }
+
+    with conn() as c:
+        rows = c.execute(
+            """SELECT id, created_at, dxm_sku, product_name, spec_text,
+                      received_qty, ali_skus, ali_order_ids, remark,
+                      COALESCE(channel,'1688') AS channel
+               FROM receipts ORDER BY id DESC"""
+        ).fetchall()
+
+    details: list[dict] = []
+    for r in rows:
+        ch = r["channel"] if r["channel"] in channels else "1688"
+        cur = channels[ch]
+        qty = int(r["received_qty"] or 0)
+        cur["receiptCount"] += 1
+        cur["qty"] += qty
+        # 订单号：拼多多的订单号也存在 ali_order_ids 里，只是前缀不同
+        for oid in (r["ali_order_ids"] or "").split(","):
+            oid = oid.strip()
+            if oid and oid not in cur["orderIds"]:
+                cur["orderIds"].append(oid)
+        details.append(
+            {
+                "id": r["id"],
+                "createdAt": r["created_at"],
+                "dxmSku": r["dxm_sku"],
+                "productName": r["product_name"] or "",
+                "specText": r["spec_text"] or "",
+                "qty": qty,
+                "aliSkus": [s for s in (r["ali_skus"] or "").split(",") if s.strip()],
+                "orderIds": [o.strip() for o in (r["ali_order_ids"] or "").split(",") if o.strip()],
+                "remark": r["remark"] or "",
+                "channel": ch,
+            }
+        )
+
+    for cur in channels.values():
+        cur["orderCount"] = len(cur["orderIds"])
+        cur["orderIds"] = cur["orderIds"][:50]  # 前端只需要看最近几条
+
+    total = _empty_channel("total")
+    for cur in channels.values():
+        total["receiptCount"] += cur["receiptCount"]
+        total["qty"] += cur["qty"]
+        total["orderCount"] += cur["orderCount"]
+    total["orderIds"] = total["orderIds"][:50]
+
+    return {"channels": channels, "total": total, "details": details[:200]}
+
+
+def _empty_channel(name: str) -> dict:
+    return {
+        "channel": name,
+        "label": {"1688": "1688", "pdd": "拼多多", "total": "合计"}.get(name, name),
+        "receiptCount": 0,
+        "orderCount": 0,
+        "qty": 0,
+        "amount": 0.0,   # 金额待接拼多多订单明细后填充
+        "orderIds": [],
+    }
 
 
 # ============ 退货提醒 ============

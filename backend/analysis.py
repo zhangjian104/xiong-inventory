@@ -448,7 +448,16 @@ def build_stock_board(
         if is_delisted:
             delisted_marked += 1
 
-        st = stock.get(dxm, {}) if dxm else {}
+        # 【库存归属：优先店小秘 SKU，未映射时退到 1688 SKU】
+        #   未映射的行没有店小秘 SKU，但用户可能给它手工补了在架数
+        #   （比如新采的货还没配映射）。这种调整挂在 1688 SKU 上，
+        #   所以这里要用 ali_sku 去查，否则用户填的数字永远显示不出来。
+        if dxm:
+            st = stock.get(dxm, {})
+        elif ali_sku:
+            st = stock.get(ali_sku, {})
+        else:
+            st = {}
         occ = occupying.get(dxm, {}) if dxm else {}
         in_stock = int(st.get("inStock") or 0)
         occupied = int(occ.get("qty") or 0)
@@ -560,6 +569,10 @@ def build_stock_board(
                 "shippedTotal": int(st.get("shippedTotal") or 0),
                 # 入库缺口：发货成功量已超过入库量（入库记录没录全，已在 0 处夹断）
                 "overflowQty": int(st.get("overflowQty") or 0),
+                # 人工调整：在架上被手工改过多少、改之前系统算的是多少
+                #   前端据此在「在架」旁边打「手工改」标记，并支持一键撤销。
+                "adjustQty": int(st.get("adjustQty") or 0),
+                "calcInStock": int(st.get("calcInStock") or 0),
                 "occupiedByState": occ.get("byState") or {},
                 "occupiedOrders": occ.get("orders") or [],
                 # 在途/待入库明细（供确认入库弹框使用）

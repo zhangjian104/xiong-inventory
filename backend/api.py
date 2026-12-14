@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import re
 import threading
 from datetime import datetime
 
@@ -27,6 +28,65 @@ app = Flask(__name__, static_folder=None)
 _cache_lock = threading.Lock()
 _cache: dict = {"rows": [], "summary": {}, "updated_at": None, "error": None}
 _collecting = False
+
+
+# ============ CORS（只给脚本用的小范围放行）============
+#
+# 【为什么需要】
+#   1688 页面上的 Tampermonkey 脚本要改店小秘 SKU 映射，得调用本地这个服务的
+#   /api/mapping。脚本运行在 air.1688.com 源下，请求 127.0.0.1:5566 属于跨域，
+#   浏览器默认会拦掉（预检失败）。
+#
+# 【为什么只放行一部分】
+#   全站开 CORS 等于让任意网页都能读写本地库存数据，风险太大。
+#   这里只对「1688 域的脚本」放行 /api/mapping 与 /api/mapping/batch，
+#   其他接口、其他来源一律不加 CORS 头。
+_ALLOWED_ORIGIN_SUFFIX = ".1688.com"
+_ALLOWED_CORS_PATHS = ("/api/mapping",)
+
+
+@app.after_request
+def _add_cors_for_script(resp):
+    path = request.path or ""
+    if not any(path == p or path.startswith(p + "/") for p in _ALLOWED_CORS_PATHS):
+        return resp
+    origin = request.headers.get("Origin") or ""
+    # 只认 1688 的域名（含各级子域）
+    if origin:
+        host = origin.split("://")[-1].split(":")[0]
+        if not (host == "1688.com" or host.endswith(_ALLOWED_ORIGIN_SUFFIX)):
+            return resp
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Max-Age"] = "600"
+        resp.headers["Vary"] = "Origin"
+
+        # ============ Private Network Access（关键，别删）============
+        #
+        # 【为什么必须加】
+        #   1688 页面是公网 https，本服务在 127.0.0.1 —— 这属于
+        #   「公网 → 私有网络」的降级访问。Chrome 会先发一个带
+        #       Access-Control-Request-Private-Network: true
+        #   的预检，并且要求响应里明确回
+        #       Access-Control-Allow-Private-Network: true
+        #   才肯放行真正的请求。
+        #
+        # 【不加会怎样】
+        #   预检虽然返回 200、CORS 头也齐全，但浏览器仍然判定不允许，
+        #   把这个请求直接掐断：开发者工具里是 net::ERR_FAILED，
+        #   fetch 抛 TypeError: Failed to fetch。
+        #   表现就是「双击能进编辑、能输入、回车也执行了 saveMapping，
+        #   但请求根本没发出去，界面上只显示保存失败」，而且服务端日志
+        #   里连一条 POST 都看不到 —— 极难排查。
+        #
+        # 【为什么放在 origin 判定之后】
+        #   这个头同样是「给该来源的授权」，只应发给已通过校验的 1688 域，
+        #   不能无条件吐给任何来源。
+        if request.headers.get("Access-Control-Request-Private-Network"):
+            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+    return resp
+
 
 
 # ============ 页面 ============
@@ -226,6 +286,7 @@ def _do_collect() -> dict:
     # ⑧ 退货提醒：1688 已签收、窗口临近、且在架还有货
     return_alerts: list[dict] = []
     return_error = None
+    signed_orders: list[dict] = []
     try:
         sign_cache = stock_mod.get_sign_cache()
         signed_orders = collector.fetch_ali_signed_orders(
@@ -258,6 +319,12 @@ def _do_collect() -> dict:
         "board": board,
         "stockSummary": s_summary,
         "returnAlerts": return_alerts,
+        # 【必须留着原始签收数据】
+        #   退货提醒 = 签收订单 + 当时的映射表 + 在架库存 三者算出来的。
+        #   用户改了店小秘 SKU 后，提醒里的 dxmSku / 在架件数都要跟着变，
+        #   但重新拉一次签收订单要请求 3 页订单 + 批量查物流（20 秒起）。
+        #   把原始数据留在这里，重算时只重跑本地聚合，不碰外部接口。
+        "signedOrders": signed_orders,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         # 实时采集完成，不再是快照数据
         "from_snapshot": False,
@@ -860,6 +927,156 @@ def api_stock_deducted():
     return jsonify({"ok": True, "items": stock_mod.list_deducted(limit)})
 
 
+@app.get("/api/stock/lookup")
+def api_stock_lookup():
+    """按店小秘 SKU 查库存快照（编辑映射时用来确认这个 SKU 有多少在架）
+
+    【为什么需要这个接口】
+      编辑 SKU 映射时，用户最怕「改完发现改错了」。
+      如果在输入框旁边直接显示该 SKU 当前的入库/在架件数，
+      一眼就能判断新填的 SKU 是不是自己想找的那个。
+
+    返回：
+      { ok, found, dxmSku, inStock, receivedTotal, shippedTotal,
+        occupied, available, inTransit, productName, specText,
+        imageUrl, receiptCount, lastReceiptAt }
+    """
+    from . import stock as stock_mod
+
+    sku = (request.args.get("sku") or "").strip()
+    if not sku:
+        return jsonify({"ok": False, "error": "缺少 sku 参数"}), 400
+
+    # 库存台账（入库 - 发货成功核减）
+    stock_map = stock_mod.stock_by_sku()
+    st = stock_map.get(sku)
+
+    # 占用：从缓存里取（没有缓存就返回 0，不触发采集）
+    occ: dict = {}
+    try:
+        occ = (_cache.get("occupying") or {}).get(sku) or {}
+    except Exception:
+        occ = {}
+
+    # 在途：从看板行里取（同一 SKU 可能有多个 1688 商品行，需累加）
+    in_transit = 0
+    signed = 0
+    for r in _cache.get("board") or []:
+        if r.get("dxmSku") == sku:
+            in_transit += int(r.get("inTransitQty") or 0)
+            signed += int(r.get("signedQty") or 0)
+
+    if not st and not occ and not in_transit:
+        return jsonify(
+            {
+                "ok": True,
+                "found": False,
+                "dxmSku": sku,
+                "inStock": 0,
+                "receivedTotal": 0,
+                "shippedTotal": 0,
+                "occupied": 0,
+                "available": 0,
+                "inTransit": 0,
+                "signed": 0,
+                "productName": "",
+                "specText": "",
+                "imageUrl": "",
+                "receiptCount": 0,
+                "lastReceiptAt": "",
+            }
+        )
+
+    st = st or {}
+    in_stock = int(st.get("inStock") or 0)
+    occupied = int(occ.get("qty") or 0)
+    return jsonify(
+        {
+            "ok": True,
+            "found": True,
+            "dxmSku": sku,
+            "inStock": in_stock,
+            "receivedTotal": int(st.get("receivedTotal") or 0),
+            "shippedTotal": int(st.get("shippedTotal") or 0),
+            "occupied": occupied,
+            "available": in_stock - occupied,
+            "inTransit": in_transit,
+            "signed": signed,
+            "productName": st.get("productName") or occ.get("name") or "",
+            "specText": st.get("specText") or occ.get("spec") or "",
+            "imageUrl": st.get("imageUrl") or occ.get("image") or "",
+            "receiptCount": int(st.get("receiptCount") or 0),
+            "lastReceiptAt": st.get("lastReceiptAt") or "",
+        }
+    )
+
+
+@app.post("/api/stock/adjust")
+def api_stock_adjust():
+    """直接修改某个 SKU 的「在架」件数
+
+    请求体：{ dxmSku, qty, remark }
+      dxmSku —— 店小秘 SKU
+      qty    —— 想设成的在架件数（>=0）
+      remark —— 可选备注（记录为什么改）
+
+    【为什么不直接改 receipts 里那条入库单】
+      在架是「入库累计 − 发货累计」算出来的。硬插入一条入库单会污染
+      入库台账：入库件数、批次、渠道统计全被带偏，事后也分不清哪条是
+      真入库、哪条是人工凑数。
+      所以调整量单独存 stock_adjust，最终在架 = 计算值 + 调整量。
+      原始台账始终真实，调整随时可撤销。
+    """
+    from . import stock as stock_mod
+
+    data = request.get_json(silent=True) or {}
+    sku = str(data.get("dxmSku") or "").strip()
+    if not sku:
+        return jsonify({"ok": False, "error": "缺少 dxmSku"}), 400
+
+    try:
+        qty = int(data.get("qty"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "qty 必须是整数"}), 400
+
+    if qty < 0:
+        return jsonify({"ok": False, "error": "在架件数不能为负"}), 400
+    if qty > 999999:
+        return jsonify({"ok": False, "error": "件数过大，请检查"}), 400
+
+    remark = str(data.get("remark") or "").strip()[:200]
+    result = stock_mod.set_adjust(sku, qty, remark)
+
+    # 调整后立即重算看板，让数字当场变过来（不重新采集外部接口）
+    _rebuild_board()
+
+    return jsonify({"ok": True, **result})
+
+
+@app.post("/api/stock/adjust/clear")
+def api_stock_adjust_clear():
+    """撤销人工调整，回到系统算出来的在架值"""
+    from . import stock as stock_mod
+
+    data = request.get_json(silent=True) or {}
+    sku = str(data.get("dxmSku") or "").strip()
+    if not sku:
+        return jsonify({"ok": False, "error": "缺少 dxmSku"}), 400
+
+    removed = stock_mod.clear_adjust(sku)
+    _rebuild_board()
+    return jsonify({"ok": True, "cleared": removed, "dxmSku": sku})
+
+
+@app.get("/api/stock/adjust")
+def api_stock_adjust_list():
+    """所有被人工调整过的 SKU（供界面标记「手工改过」）"""
+    from . import stock as stock_mod
+
+    items = stock_mod.list_adjust()
+    return jsonify({"ok": True, "items": items, "count": len(items)})
+
+
 # ============ 退货提醒 ============
 
 @app.get("/api/stock/return-alerts")
@@ -989,6 +1206,56 @@ def api_mapping_list():
     items = [{"aliSku": k, "dxmSku": v} for k, v in sorted(m.items())]
     return jsonify({"ok": True, "items": items, "count": len(items),
                     "dismissed": sorted(dismissed)})
+
+
+@app.post("/api/mapping/move-group")
+def api_mapping_move_group():
+    """把一个店小秘 SKU 名下的全部 1688 SKU 整体改到另一个店小秘 SKU。
+
+    请求体：{ fromDxm, toDxm }
+      fromDxm —— 改之前的店小秘 SKU（这一行的当前值）
+      toDxm   —— 改成的新店小秘 SKU
+
+    【为什么需要这个接口，而不是复用 /api/mapping/batch】
+      batch 接口信任前端传来的 aliSkus 列表。但那个列表来自看板缓存，
+      可能不完整（比如缓存是几分钟前的、或某次重算只带了一部分）。
+      实测踩过：某组实际 5 个 1688 SKU，前端只传了 4 个，
+      结果剩下那 1 个还挂在旧店小秘 SKU 上，库存就被拆成了两半。
+
+      这里改成「以服务端的映射表为准」：前端只告诉我要从哪个组改到哪个组，
+      具体有哪些 1688 SKU 由后端自己查。前端漏传也不会漏改。
+
+    【语义边界 —— 只动这一组】
+      只影响 fromDxm 名下的 SKU。其他店小秘 SKU 的映射一条都不碰。
+      这正是用户要的：同组一起变，异组不受影响。
+    """
+    data = request.get_json(silent=True) or {}
+    from_dxm = str(data.get("fromDxm") or "").strip()
+    to_dxm = str(data.get("toDxm") or "").strip()
+
+    if not from_dxm or not to_dxm:
+        return jsonify({"ok": False, "error": "fromDxm 和 toDxm 都不能为空"}), 400
+    if not re.match(r"^\d{8,20}$", to_dxm):
+        return jsonify({"ok": False, "error": "店小秘 SKU 格式不对（应为 8~20 位数字）"}), 400
+    if from_dxm == to_dxm:
+        return jsonify({"ok": True, "moved": [], "count": 0, "unchanged": True})
+
+    # ① 以映射表为准，查出这一组的全部 1688 SKU
+    targets = mapping.lookup_ali_list(from_dxm)
+    if not targets:
+        return jsonify({
+            "ok": False,
+            "error": f"映射表里找不到 {from_dxm} 名下的 1688 SKU（看板可能已过期，请刷新页面）",
+        }), 409
+
+    # ② 逐个改到新店小秘 SKU，并解除可能存在的黑名单
+    for a in targets:
+        store.unexclude_ali_sku(a)
+        mapping.set_mapping(a, to_dxm)
+
+    _rebuild_board()
+    print(f"[mapping] 整组迁移 {from_dxm} → {to_dxm}，共 {len(targets)} 个 1688 SKU")
+    return jsonify({"ok": True, "moved": targets, "count": len(targets)})
 
 
 @app.post("/api/mapping")
@@ -1131,63 +1398,69 @@ def _resync_rows(rows: list[dict]) -> list[dict]:
 
     for r in rows:
         # 用于解析店小秘 SKU 的候选（已剔除排除项）
-        ali_skus = [a for a in (r.get("aliSkus") or []) if a not in excluded]
+        cand = [a for a in (r.get("aliSkus") or []) if a not in excluded]
         # 明细保留全部，便于用户「删了再加回来」时不丢物流数据
         detail_map = dict(r.get("aliDetails") or {})
 
-        dxm = ""
-        for a in ali_skus:
-            d = mapping.lookup_dxm(a)
-            if d:
-                dxm = d
-                break
+        # 【按最新映射把这一行拆开，不要整行塞给第一个 SKU 的映射】
+        #   踩过的坑：缓存行里 [SKU1, SKU2] 原本都属于店小秘 A。
+        #   用户把 SKU1 改到 B 之后，如果只取「第一个能查到映射的」当 dxm，
+        #   就会得到 dxm=B，但 aliSkus 仍是 [SKU1, SKU2] ——
+        #   SKU2 明明还属于 A，却被拖进了 B 那一行。
+        #   表现就是「我只改了一个 SKU，另一个也跟着变了」。
+        #
+        #   正确做法：按每个 SKU 自己的映射分组，属于 A 的留在 A，属于 B 的去 B。
+        groups: dict[str, list[str]] = {}
+        for a in cand:
+            d = mapping.lookup_dxm(a) or ""
+            groups.setdefault(d, []).append(a)
 
-        # 本行没有 1688 SKU（纯占用行）：用店小秘 SKU 反查它名下的 1688 SKU
-        if not ali_skus and r.get("dxmSku"):
-            dxm = r["dxmSku"]
+        # 没有任何 1688 SKU 的行（纯占用行）：沿用原来的店小秘 SKU
+        if not groups:
+            groups = {r.get("dxmSku") or "": []}
 
-        # 【关键】用映射表反查补全 1688 SKU
-        # 用户在界面上新增映射后，映射表里有、但缓存行里还没有这个 SKU。
-        # 预警页是实时读映射表的，库存页读缓存行 —— 不补全就会两边不一致。
-        if dxm:
-            for a in mapping.lookup_ali_list(dxm):
-                if a not in excluded and a not in ali_skus:
-                    ali_skus.append(a)
+        for dxm, ali_skus in groups.items():
+            # 【反向补全】映射表里有、但缓存行里还没有的 SKU 也要带上。
+            #   采集时和现在之间可能新增了映射，不补就会发现「映射加了但看不到」。
+            if dxm:
+                for a in mapping.lookup_ali_list(dxm):
+                    if a not in excluded and a not in ali_skus:
+                        ali_skus.append(a)
 
-        key = dxm or f"__unmapped__{(ali_skus or [''])[0]}"
+            key = dxm or f"__unmapped__{(ali_skus or [''])[0]}"
 
-        if key not in merged:
-            merged[key] = {
-                **r,
-                "dxmSku": dxm,
-                "aliSkus": list(ali_skus),
-                "aliDetails": dict(detail_map),
-            }
-            order.append(key)
-            continue
+            if key not in merged:
+                merged[key] = {
+                    **r,
+                    "dxmSku": dxm,
+                    "aliSkus": list(ali_skus),
+                    "aliDetails": dict(detail_map),
+                }
+                order.append(key)
+                continue
 
-        # 合并到已有行
-        cur = merged[key]
-        for a in ali_skus:
-            if a not in cur["aliSkus"]:
-                cur["aliSkus"].append(a)
-        cur["aliDetails"].update(detail_map)
-        cur["inTransitQty"] = int(cur.get("inTransitQty") or 0) + int(
-            r.get("inTransitQty") or 0
-        )
-        cur["receivedQty"] = int(cur.get("receivedQty") or 0) + int(
-            r.get("receivedQty") or 0
-        )
-        for oid in r.get("aliOrderIds") or []:
-            if oid not in cur.setdefault("aliOrderIds", []):
-                cur["aliOrderIds"].append(oid)
-        cur.setdefault("orderStatus", {}).update(r.get("orderStatus") or {})
-        # 状态取「最未到位」的那个
-        if analysis.status_rank(r.get("traceStatus") or "") < analysis.status_rank(
-            cur.get("traceStatus") or ""
-        ):
-            cur["traceStatus"] = r.get("traceStatus") or ""
-            cur["mailNo"] = r.get("mailNo") or cur.get("mailNo") or ""
+            # 合并到已有行
+            cur = merged[key]
+            for a in ali_skus:
+                if a not in cur["aliSkus"]:
+                    cur["aliSkus"].append(a)
+            cur["aliDetails"].update(detail_map)
+            cur["inTransitQty"] = int(cur.get("inTransitQty") or 0) + int(
+                r.get("inTransitQty") or 0
+            )
+            cur["receivedQty"] = int(cur.get("receivedQty") or 0) + int(
+                r.get("receivedQty") or 0
+            )
+            for oid in r.get("aliOrderIds") or []:
+                if oid not in cur.setdefault("aliOrderIds", []):
+                    cur["aliOrderIds"].append(oid)
+            cur.setdefault("orderStatus", {}).update(r.get("orderStatus") or {})
+            # 状态取「最未到位」的那个
+            if analysis.status_rank(r.get("traceStatus") or "") < analysis.status_rank(
+                cur.get("traceStatus") or ""
+            ):
+                cur["traceStatus"] = r.get("traceStatus") or ""
+                cur["mailNo"] = r.get("mailNo") or cur.get("mailNo") or ""
 
     return [merged[k] for k in order]
 
@@ -1219,6 +1492,20 @@ def _rebuild_board() -> None:
             _cache["rows"] = fresh
             _cache["board"] = board
             _cache["stockSummary"] = analysis.stock_summary(board)
+
+        # 【退货提醒也要跟着重算】
+        #   提醒里带 店小秘 SKU 和在架件数，两个都依赖映射表。
+        #   改了映射却不重算，界面上就会一直显示旧 SKU / 旧件数
+        #   —— 用户会以为"改了没用"。
+        #
+        #   这里复用采集时存下的 signedOrders（原始签收订单），
+        #   只重跑本地聚合，不重新请求 1688（否则每次改 SKU 都要等 20 秒）。
+        signed_orders = _cache.get("signedOrders") or []
+        if signed_orders:
+            with _cache_lock:
+                _cache["returnAlerts"] = analysis.build_return_alerts(
+                    signed_orders, stock_map, stock_mod.list_return_dismissed()
+                )
     except Exception as exc:
         print(f"[warn] 重算库存看板失败: {exc}")
 

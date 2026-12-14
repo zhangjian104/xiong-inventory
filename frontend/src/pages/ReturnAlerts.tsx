@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Check,
   Clock,
+  Pencil,
   RotateCcw,
   Undo2,
   X,
@@ -183,17 +184,49 @@ export function ReturnAlerts({ onCountChange }: { onCountChange?: (n: number) =>
                   ) : null}
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-xs">{it.productName}</div>
-                    <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
-                      <span className="truncate">{it.specText}</span>
-                      <code className="text-primary">{it.dxmSku}</code>
-                    </div>
+                    {it.specText && (
+                      <div className="truncate text-[10px] text-muted-foreground">
+                        {it.specText}
+                      </div>
+                    )}
                   </div>
-                  <div className="shrink-0 text-right text-[11px]">
-                    <div className="text-muted-foreground">
-                      本单买 <b className="text-foreground">{it.orderQty}</b> 件
+                  {/* 【右侧：两行两列对齐】
+                      第 1 行  店小秘 SKU  ←→  本单买 N 件
+                      第 2 行  1688 SKU    ←→  在架剩 N 件
+
+                      为什么做成两行：
+                        两个 SKU 并排会挤在一起，长 SKU 还会换行错位，一眼扫不清。
+                        竖排 + 和件数逐行对齐后，横向看是「SKU → 件数」，读起来是一条直线。
+
+                      为什么两个 SKU 都要显示：
+                        退货要对两边账 —— 店小秘 SKU 是库存记账主体（退货申请填它），
+                        1688 SKU 是 1688 后台/客服核对的采购规格号。
+                        只给一个就得去别处翻另一个，很容易退错货。 */}
+                  <div className="flex shrink-0 flex-col gap-1 text-[10px]">
+                    <div className="flex items-center justify-end gap-2">
+                      <ReturnDxmSkuCell
+                        item={it}
+                        onSaved={() => {
+                          void load();
+                        }}
+                      />
+                      <span className="w-[88px] shrink-0 text-right text-muted-foreground">
+                        本单买 <b className="text-foreground">{it.orderQty}</b> 件
+                      </span>
                     </div>
-                    <div className="font-semibold text-emerald-700">
-                      在架剩 {it.inStockQty} 件
+                    <div className="flex items-center justify-end gap-2">
+                      <span
+                        className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-1 py-0.5"
+                        title="1688 采购 SKU（1688 后台核对用）"
+                      >
+                        <span className="text-sky-600">1688</span>
+                        <code className="font-semibold tabular-nums text-sky-800">
+                          {it.aliSku || '—'}
+                        </code>
+                      </span>
+                      <span className="w-[88px] shrink-0 text-right font-semibold text-emerald-700">
+                        在架剩 {it.inStockQty} 件
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -208,6 +241,135 @@ export function ReturnAlerts({ onCountChange }: { onCountChange?: (n: number) =>
         点过的不会再提醒。
       </div>
     </div>
+  );
+}
+
+/**
+ * 退货提醒里的「店小秘 SKU」单元格：单击可改
+ *
+ * 【为什么这里要能改】
+ *   退货时需要按店小秘 SKU 对账（退货申请填的就是它）。
+ *   如果映射是错的/缺失的，用户就得切到「SKU 映射」页去找那一行改，
+ *   回来还得重新找到这条退货提醒 —— 来回跳很容易改错单。
+ *   就地点击修改，改完立刻重新拉取，件数会跟着重算。
+ *
+ * 【改的是映射，不是库存】
+ *   这里提交的是「这个 1688 SKU 该对应哪个店小秘 SKU」，
+ *   走的是 /api/mapping/batch，只动这一条映射，不影响同组其他 1688 SKU。
+ */
+function ReturnDxmSkuCell({ item, onSaved }: { item: ReturnAlertItem; onSaved: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [val, setVal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const hasSku = !!item.dxmSku;
+
+  const startEdit = () => {
+    setVal(item.dxmSku || '');
+    setErr('');
+    setEditing(true);
+  };
+
+  const submit = async () => {
+    const next = val.trim();
+    if (!next) {
+      setErr('不能为空');
+      return;
+    }
+    if (!/^\d{8,20}$/.test(next)) {
+      setErr('格式不对（应为 8~20 位数字）');
+      return;
+    }
+    if (next === item.dxmSku) {
+      setEditing(false);
+      return;
+    }
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await fetch('/api/mapping/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dxmSku: next,
+          aliSkus: [item.aliSku],
+          removeAliSkus: [],
+        }),
+      }).then((x) => x.json());
+      if (r.ok) {
+        setEditing(false);
+        onSaved();
+      } else {
+        setErr(r.error ?? '保存失败');
+      }
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <span className="inline-flex flex-col items-end gap-0.5">
+        <span className="inline-flex items-center gap-0.5 rounded border border-emerald-400 bg-white px-1 py-0.5">
+          <input
+            autoFocus
+            value={val}
+            onChange={(e) => setVal(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') void submit();
+              if (e.key === 'Escape') setEditing(false);
+            }}
+            inputMode="numeric"
+            placeholder="店小秘 SKU"
+            className="w-24 rounded border border-emerald-300 px-1 text-right text-[10px] font-semibold tabular-nums text-emerald-800 outline-none focus:border-emerald-500"
+          />
+          <button
+            onClick={() => void submit()}
+            disabled={busy}
+            title="保存（回车）"
+            className="rounded bg-emerald-600 p-0.5 text-white hover:bg-emerald-700 disabled:opacity-50"
+          >
+            <Check className="size-2.5" />
+          </button>
+          <button
+            onClick={() => setEditing(false)}
+            title="取消（Esc）"
+            className="rounded p-0.5 text-slate-500 hover:bg-slate-100"
+          >
+            <X className="size-2.5" />
+          </button>
+        </span>
+        {err && <span className="text-[9px] text-rose-600">{err}</span>}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      onClick={startEdit}
+      title="点击修改店小秘 SKU"
+      className={cn(
+        'inline-flex items-center gap-1 rounded border px-1 py-0.5 transition',
+        hasSku
+          ? 'border-emerald-200 bg-emerald-50 hover:border-emerald-400 hover:bg-emerald-100'
+          : 'border-amber-200 bg-amber-50 hover:border-amber-400 hover:bg-amber-100',
+      )}
+    >
+      <span className={hasSku ? 'text-emerald-600' : 'text-amber-600'}>店小秘</span>
+      <code
+        className={cn(
+          'font-semibold tabular-nums',
+          hasSku ? 'text-emerald-800' : 'text-amber-700',
+        )}
+      >
+        {item.dxmSku || '未映射'}
+      </code>
+      <Pencil className="size-2.5 opacity-40" />
+    </button>
   );
 }
 
