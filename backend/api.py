@@ -1630,6 +1630,10 @@ def serve() -> None:
     store.init_occupy()
     store.init_offer()
     store.init_excluded()
+    # SKU 映射：首次运行时把内置种子铺到 data/sku_map.json
+    # 【为什么必须有】data/ 被 gitignore 排除，全新克隆的仓库没有映射表，
+    # 不播种的话所有商品都显示「未映射」，核心功能不可用。
+    mapping.init()
     from . import stock as stock_mod
     stock_mod.init()
     stock_mod.init_return()

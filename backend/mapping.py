@@ -2,7 +2,14 @@
 
 【数据来源优先级】
   1. data/sku_map.json —— 用户手动维护/程序补录的映射（可写）
-  2. 内置种子映射 —— 从扩展里的 sku-map.ts 迁移过来（只读）
+  2. backend/seed/sku_map.json —— 内置种子映射（只读，随仓库分发）
+
+【为什么要有种子映射】
+  data/ 目录被 .gitignore 排除（含登录 Cookie 与业务数据库），
+  所以全新克隆的仓库里没有 data/sku_map.json。
+  没有映射表时所有商品都显示「未映射」，核心功能等于不可用。
+  因此把初始映射作为只读种子随代码一起分发，
+  首次运行时自动播种到 data/sku_map.json，之后用户改动只写后者。
 
 【映射方向】
   1688SKU → 店小秘SKU。注意是「多对一」：多个 1688 SKU 可对应同一个店小秘 SKU
@@ -17,6 +24,8 @@ from .config import DATA_DIR
 
 MAP_PATH = DATA_DIR / "sku_map.json"
 DISMISS_PATH = DATA_DIR / "dismissed_skus.json"
+# 种子映射：随代码分发，只读
+SEED_PATH = Path(__file__).parent / "seed" / "sku_map.json"
 
 
 def _load(path: Path) -> dict:
@@ -32,10 +41,36 @@ def _save(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _seed_if_empty() -> None:
+    """首次运行时把种子映射播种到 data/sku_map.json
+
+    【只在文件不存在时播种】
+      一旦用户改过映射，data/sku_map.json 就是唯一事实来源。
+      每次启动都覆盖会把用户的修改冲掉，所以只在缺失时铺一次。
+    """
+    if MAP_PATH.exists():
+        return
+    seed = _load(SEED_PATH)
+    if not seed:
+        return
+    MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _save(MAP_PATH, seed)
+
+
+def init() -> None:
+    """启动时调用：确保映射表就绪"""
+    _seed_if_empty()
+
+
 # ============ 映射读写 ============
 
 def load_map() -> dict[str, str]:
-    """返回 {1688SKU: 店小秘SKU}"""
+    """返回 {1688SKU: 店小秘SKU}
+
+    文件不存在时先尝试用种子映射播种，保证新克隆的仓库开箱可用。
+    """
+    if not MAP_PATH.exists():
+        _seed_if_empty()
     return _load(MAP_PATH)
 
 
